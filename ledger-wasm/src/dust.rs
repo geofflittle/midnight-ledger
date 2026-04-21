@@ -1470,6 +1470,41 @@ impl DustLocalState {
         Ok(DustLocalStateWithChanges::from(with_changes))
     }
 
+    /// Fast-sync helper: shared-tree replay that retains every leaf.
+    ///
+    /// Mirrors [`replayEvents`] but calls `DustLocalState::replay_events_no_collapse`
+    /// so merkle-tree leaves are not pruned against `sk`. Intended for
+    /// server-side indexers maintaining a canonical shared snapshot that any
+    /// client can later specialize via {@link replayPerWalletOnly}.
+    #[wasm_bindgen(js_name = "replayEventsNoCollapse")]
+    pub fn replay_events_no_collapse(
+        &self,
+        sk: &DustSecretKey,
+        events: Vec<Event>,
+    ) -> Result<DustLocalState, JsError> {
+        let sk = sk.try_unwrap()?;
+        let events = events.iter().map(|event| &event.0);
+        Ok(DustLocalState(self.0.replay_events_no_collapse(&sk, events)?))
+    }
+
+    /// Fast-sync helper: specialize a shared-tree snapshot for `sk`.
+    ///
+    /// Mirrors [`replayEvents`] but calls `DustLocalState::replay_per_wallet_only`,
+    /// which populates per-wallet fields (`dust_utxos`, `nullifiers`, etc.)
+    /// against existing shared trees rather than rebuilding them. Intended
+    /// for clients that deserialized a server-built snapshot produced via
+    /// {@link replayEventsNoCollapse}.
+    #[wasm_bindgen(js_name = "replayPerWalletOnly")]
+    pub fn replay_per_wallet_only(
+        &self,
+        sk: &DustSecretKey,
+        events: Vec<Event>,
+    ) -> Result<DustLocalState, JsError> {
+        let sk = sk.try_unwrap()?;
+        let events = events.iter().map(|event| &event.0);
+        Ok(DustLocalState(self.0.replay_per_wallet_only(&sk, events)?))
+    }
+
     #[wasm_bindgen(js_name = "addUtxo")]
     pub fn add_utxo(
         &self,
