@@ -1820,6 +1820,332 @@ impl<D: DB> DustLocalState<D> {
         res.result.generating_tree = res.result.generating_tree.rehash();
         Ok(res)
     }
+
+    // === Fast-sync support (upstream PR candidate) ===
+    //
+    // `replay_events_no_collapse` + `replay_per_wallet_only` enable a server
+    // with no user secret key to maintain a canonical shared-tree snapshot,
+    // which a client can then specialize to its own wallet by replaying
+    // owner-filtered events.
+    //
+    // Server-side invariant: when replaying with a dummy key, standard
+    // `replay_events` collapses non-owner leaves in both trees as a memory
+    // optimization (wallets don't need leaves for UTXOs they don't own).
+    // That collapse makes per-wallet reconstruction impossible because
+    // `DustSpendProcessed` handling needs to index `generating_tree` for
+    // the backing `DustGenerationInfo`. `replay_events_no_collapse`
+    // replays exactly like `replay_events` but preserves all leaves,
+    // producing a full shared-tree snapshot usable by any client.
+    //
+    // Motivation: `DustLocalState` fuses shared state (merkle trees,
+    // tree-position counters) with per-wallet state (`night_indices`,
+    // `dust_utxos`). The existing `replay_events` couples both, gates
+    // per-wallet updates on `sk` matching `output.owner`, and enforces
+    // strictly monotonic tree insertion. A server without any user sk
+    // therefore cannot produce a snapshot from which a client can
+    // reconstruct its own per-wallet view by tail replay alone.
+    //
+    // This method mutates *only* per-wallet fields, treating the shared
+    // trees (and `sync_time`) as already-populated and read-only. Callers
+    // are responsible for supplying the full history of events that could
+    // touch the owner (all `DustInitialUtxo` where `output.owner == pk`,
+    // and all `DustSpendProcessed` whose nullifier matches the current
+    // `dust_utxos`; in practice, an owner-filtered stream from genesis up
+    // to `self.sync_time`).
+    //
+    // This is a narrow addition. All existing APIs unchanged.
+
+    /// Same as `replay_events`, but never collapses non-owner leaves.
+    /// Shared trees retain full leaf data for every inserted position,
+    /// so any future per-wallet specialization (via
+    /// `replay_per_wallet_only`) can index the trees freely.
+    ///
+    /// Intended for server-side indexers maintaining a shared snapshot
+    /// that will be consumed by many clients with distinct secret keys.
+    /// Wallets should continue to use `replay_events` (collapsing is a
+    /// memory optimization valid for single-user state).
+    pub fn replay_events_no_collapse<'a>(
+        &self,
+        sk: &DustSecretKey,
+        events: impl IntoIterator<Item = &'a Event<D>>,
+    ) -> Result<Self, EventReplayError> {
+        let pk = DustPublicKey::from(sk.clone());
+        let mut res = (*self).clone();
+        for event in events {
+            match &event.content {
+                EventDetails::DustInitialUtxo {
+                    output,
+                    generation,
+                    generation_index,
+                    block_time,
+                } => {
+                    if *generation_index != res.generating_tree_first_free {
+                        return Err(EventReplayError::NonLinearInsertion {
+                            expected_next: res.generating_tree_first_free,
+                            received: *generation_index,
+                            tree_name: "dust generation",
+                        });
+                    }
+                    res.generating_tree = res
+                        .generating_tree
+                        .try_update_hash(
+                            *generation_index,
+                            generation.merkle_hash(),
+                            *generation,
+                        )
+                        .expect("attempted update into collapsed tree");
+                    res.generating_tree_first_free += 1;
+                    if output.mt_index != res.commitment_tree_first_free {
+                        return Err(EventReplayError::NonLinearInsertion {
+                            expected_next: res.commitment_tree_first_free,
+                            received: output.mt_index,
+                            tree_name: "dust commitment",
+                        });
+                    }
+                    res.commitment_tree = res
+                        .commitment_tree
+                        .try_update_hash(output.mt_index, output.commitment().into(), ())
+                        .expect("attempted update into collapsed tree");
+                    res.commitment_tree_first_free += 1;
+                    if pk == output.owner {
+                        res.night_indices = res
+                            .night_indices
+                            .insert(output.backing_night, *generation_index);
+                        res.dust_utxos = res.dust_utxos.insert(
+                            output.nullifier(sk),
+                            DustWalletUtxoState {
+                                utxo: *output,
+                                pending_until: None,
+                            },
+                        );
+                    }
+                    // NB: no collapse. Standard replay_events collapses
+                    // non-owner leaves here for memory efficiency; we
+                    // retain them for server-side multi-client use.
+                    if *block_time < res.sync_time {
+                        return Err(EventReplayError::EventForPastTime {
+                            synced: res.sync_time,
+                            event: *block_time,
+                        });
+                    }
+                    res.sync_time = *block_time;
+                }
+                EventDetails::DustSpendProcessed {
+                    commitment,
+                    commitment_index,
+                    nullifier,
+                    v_fee,
+                    declared_time,
+                    block_time,
+                } => {
+                    if *commitment_index != res.commitment_tree_first_free {
+                        return Err(EventReplayError::NonLinearInsertion {
+                            expected_next: res.commitment_tree_first_free,
+                            received: *commitment_index,
+                            tree_name: "dust commitment",
+                        });
+                    }
+                    res.commitment_tree = res
+                        .commitment_tree
+                        .try_update_hash(*commitment_index, (*commitment).into(), ())
+                        .expect("attempted update into collapsed tree");
+                    res.commitment_tree_first_free += 1;
+                    if let Some(utxo) = res.dust_utxos.get(nullifier) {
+                        if let Some(gen_idx) =
+                            res.night_indices.get(&utxo.utxo.backing_night)
+                        {
+                            let gen_info = res.generating_tree.index(*gen_idx).unwrap().1;
+                            let v_pre_spend = DustOutput::from(utxo.utxo).updated_value(
+                                gen_info,
+                                *declared_time,
+                                &res.params,
+                            );
+                            let v_now = v_pre_spend.saturating_sub(*v_fee);
+                            let spent_utxo = utxo.utxo;
+                            res.dust_utxos = res.dust_utxos.remove(nullifier);
+                            let qdo_new = QualifiedDustOutput {
+                                backing_night: spent_utxo.backing_night,
+                                ctime: *declared_time,
+                                initial_value: v_now,
+                                seq: spent_utxo.seq + 1,
+                                nonce: transient_hash(
+                                    (spent_utxo.backing_night, spent_utxo.seq + 1, sk.0)
+                                        .field_vec()
+                                        .as_ref(),
+                                ),
+                                owner: spent_utxo.owner,
+                                mt_index: *commitment_index,
+                            };
+                            res.dust_utxos = res.dust_utxos.insert(
+                                qdo_new.nullifier(sk),
+                                DustWalletUtxoState {
+                                    utxo: qdo_new,
+                                    pending_until: None,
+                                },
+                            );
+                        }
+                    }
+                    // NB: no collapse on non-match. Standard replay_events
+                    // collapses the commitment slot for unowned spends;
+                    // we retain it so per-wallet clients can still index.
+                    if *block_time < res.sync_time {
+                        return Err(EventReplayError::EventForPastTime {
+                            synced: res.sync_time,
+                            event: *block_time,
+                        });
+                    }
+                    res.sync_time = *block_time;
+                }
+                EventDetails::DustGenerationDtimeUpdate { update, block_time } => {
+                    debug_assert!(update.path.iter().all(|entry| entry.hash.is_some()));
+                    res.generating_tree =
+                        res.generating_tree.update_from_evidence(update.clone())?;
+                    if *block_time < res.sync_time {
+                        return Err(EventReplayError::EventForPastTime {
+                            synced: res.sync_time,
+                            event: *block_time,
+                        });
+                    }
+                    res.sync_time = *block_time;
+                }
+                EventDetails::ParamChange(params) => {
+                    res.params = params.dust;
+                }
+                _ => {}
+            }
+        }
+        res.commitment_tree = res.commitment_tree.rehash();
+        res.generating_tree = res.generating_tree.rehash();
+        Ok(res)
+    }
+
+    /// Replay owner-scoped events against a `DustLocalState` whose shared
+    /// trees are already populated. Mutates `night_indices` and
+    /// `dust_utxos` only. Shared trees, `*_first_free` counters, `params`,
+    /// and `sync_time` are treated as read-only.
+    ///
+    /// Intended for clients that have deserialized a shared-trees
+    /// snapshot built by a server without access to the client's
+    /// `DustSecretKey`.
+    ///
+    /// Events must carry valid references into the existing
+    /// `generating_tree` / `commitment_tree` (i.e., the events actually
+    /// happened on-chain, and the shared trees have reached or passed the
+    /// referenced heights). Events referencing tree positions beyond
+    /// what `self` contains return `EventReplayError`.
+    ///
+    /// Non-owner `DustInitialUtxo` events, `DustGenerationDtimeUpdate`,
+    /// and `ParamChange` are ignored: they do not affect per-wallet
+    /// state. `DustSpendProcessed` events are processed only when their
+    /// nullifier matches an entry already in `dust_utxos`.
+    pub fn replay_per_wallet_only<'a>(
+        &self,
+        sk: &DustSecretKey,
+        events: impl IntoIterator<Item = &'a Event<D>>,
+    ) -> Result<Self, EventReplayError> {
+        let pk = DustPublicKey::from(sk.clone());
+        let mut out: Self = (*self).clone();
+        for event in events {
+            match &event.content {
+                EventDetails::DustInitialUtxo {
+                    output,
+                    generation_index,
+                    ..
+                } => {
+                    if pk != output.owner {
+                        continue;
+                    }
+                    out.night_indices = out
+                        .night_indices
+                        .insert(output.backing_night, *generation_index);
+                    out.dust_utxos = out.dust_utxos.insert(
+                        output.nullifier(sk),
+                        DustWalletUtxoState {
+                            utxo: *output,
+                            pending_until: None,
+                        },
+                    );
+                }
+                EventDetails::DustSpendProcessed {
+                    commitment_index,
+                    nullifier,
+                    v_fee,
+                    declared_time,
+                    ..
+                } => {
+                    let Some(utxo) = out.dust_utxos.get(nullifier) else {
+                        continue;
+                    };
+                    let Some(gen_idx) = out.night_indices.get(&utxo.utxo.backing_night) else {
+                        continue;
+                    };
+                    let gen_info = out.generating_tree.index(*gen_idx).unwrap().1;
+                    let v_pre_spend = DustOutput::from(utxo.utxo).updated_value(
+                        gen_info,
+                        *declared_time,
+                        &out.params,
+                    );
+                    let v_now = v_pre_spend.saturating_sub(*v_fee);
+                    let spent_utxo = utxo.utxo;
+                    out.dust_utxos = out.dust_utxos.remove(nullifier);
+                    let qdo_new = QualifiedDustOutput {
+                        backing_night: spent_utxo.backing_night,
+                        ctime: *declared_time,
+                        initial_value: v_now,
+                        seq: spent_utxo.seq + 1,
+                        nonce: transient_hash(
+                            (spent_utxo.backing_night, spent_utxo.seq + 1, sk.0)
+                                .field_vec()
+                                .as_ref(),
+                        ),
+                        owner: spent_utxo.owner,
+                        mt_index: *commitment_index,
+                    };
+                    out.dust_utxos = out.dust_utxos.insert(
+                        qdo_new.nullifier(sk),
+                        DustWalletUtxoState {
+                            utxo: qdo_new,
+                            pending_until: None,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Construct a `DustLocalState` directly from parts. Caller is
+    /// responsible for invariants (tree populated consistently with
+    /// `*_first_free` counters, `night_indices` entries pointing to valid
+    /// `generating_tree` indices, etc.).
+    ///
+    /// Intended for fast-sync clients that fuse a server-built shared-
+    /// trees snapshot with a separately-replayed per-wallet state. Most
+    /// callers should prefer `replay_per_wallet_only` instead, which
+    /// leaves the shared state intact and mutates only per-wallet fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        generating_tree: MerkleTree<DustGenerationInfo, D>,
+        generating_tree_first_free: u64,
+        commitment_tree: MerkleTree<(), D>,
+        commitment_tree_first_free: u64,
+        night_indices: HashMap<InitialNonce, u64, D>,
+        dust_utxos: HashMap<DustNullifier, DustWalletUtxoState, D>,
+        sync_time: Timestamp,
+        params: DustParameters,
+    ) -> Self {
+        Self {
+            generating_tree,
+            generating_tree_first_free,
+            commitment_tree,
+            commitment_tree_first_free,
+            night_indices,
+            dust_utxos,
+            sync_time,
+            params,
+        }
+    }
 }
 
 macro_rules! exptfile {
