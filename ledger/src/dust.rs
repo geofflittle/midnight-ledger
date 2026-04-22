@@ -1888,12 +1888,11 @@ impl<D: DB> DustLocalState<D> {
                     }
                     res.generating_tree = res
                         .generating_tree
-                        .try_update_hash(
+                        .update_hash(
                             *generation_index,
                             generation.merkle_hash(),
                             *generation,
-                        )
-                        .expect("attempted update into collapsed tree");
+                        );
                     res.generating_tree_first_free += 1;
                     if output.mt_index != res.commitment_tree_first_free {
                         return Err(EventReplayError::NonLinearInsertion {
@@ -1904,8 +1903,7 @@ impl<D: DB> DustLocalState<D> {
                     }
                     res.commitment_tree = res
                         .commitment_tree
-                        .try_update_hash(output.mt_index, output.commitment().into(), ())
-                        .expect("attempted update into collapsed tree");
+                        .update_hash(output.mt_index, output.commitment().into(), ());
                     res.commitment_tree_first_free += 1;
                     if pk == output.owner {
                         res.night_indices = res
@@ -1947,8 +1945,7 @@ impl<D: DB> DustLocalState<D> {
                     }
                     res.commitment_tree = res
                         .commitment_tree
-                        .try_update_hash(*commitment_index, (*commitment).into(), ())
-                        .expect("attempted update into collapsed tree");
+                        .update_hash(*commitment_index, (*commitment).into(), ());
                     res.commitment_tree_first_free += 1;
                     if let Some(utxo) = res.dust_utxos.get(nullifier) {
                         if let Some(gen_idx) =
